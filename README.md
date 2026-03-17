@@ -1,36 +1,80 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ISR `onRequestError` Repro
 
-## Getting Started
+This repo is a minimal App Router repro for comparing:
 
-First, run the development server:
+- `force-dynamic` request failures
+- `force-static` ISR background revalidation failures
+- `force-static` ISR failures that occur inside a `Suspense` subtree
+
+Both routes use the same time-based failure input. The URL contains a `failAt`
+timestamp in milliseconds. Before that time, the render succeeds. After that
+time, the shared data loader throws.
+
+## Routes
+
+- `/dynamic/[failAt]`
+  - `dynamic = "force-dynamic"`
+  - expected result after `failAt`: request returns `500` and
+    `instrumentation.onRequestError` logs
+- `/isr/[failAt]`
+  - `dynamic = "force-static"`
+  - `revalidate = 5`
+  - expected result after `failAt`: stale `200` is served while background
+    revalidation throws
+- `/isr-suspense/[failAt]`
+  - `dynamic = "force-static"`
+  - `revalidate = 5`
+  - the page shell wraps an async child in `<Suspense>`
+  - expected result after `failAt`: stale `200` is served while the Suspense
+    subtree throws during background revalidation
+
+The root page `/` generates fresh links for both scenarios using
+`Date.now() + 30_000`.
+
+## Local verification
+
+Run the app in production mode:
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+pnpm build
+pnpm start
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Then:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. Open `/` and copy the generated `dynamic`, `isr`, and `isr-suspense` URLs.
+2. Visit all three URLs before the displayed fail time.
+3. Wait until the fail time has passed.
+4. For the ISR routes, also wait at least 5 seconds after the first successful
+   request so the cached page is stale.
+5. Refresh the dynamic URL.
+   - Expected: `500`
+   - Expected log: `[instrumentation.onRequestError] ...`
+6. Refresh the ISR URL.
+   - Expected response: stale `200`
+   - Bug present: render failure appears in runtime logs, but there is no
+     `[instrumentation.onRequestError] ...` line for that background
+     revalidation
+7. Refresh the ISR + Suspense URL.
+   - Expected response: stale `200`
+   - Bug present: render failure appears in runtime logs, but there is no
+     `[instrumentation.onRequestError] ...` line for that background
+     revalidation from within the Suspense subtree
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Vercel verification
 
-## Learn More
+Deploy the repo as-is. Then repeat the same request order against the deployed
+URL.
 
-To learn more about Next.js, take a look at the following resources:
+What to check:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- Runtime logs should show the simulated render error for all scenarios after
+  `failAt`
+- The dynamic route should also emit the
+  `[instrumentation.onRequestError]` line
+- If the reported bug is real, either ISR route will not emit that line during
+  background revalidation even though the render error is present in logs
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+This repo does not include Datadog or `@vercel/otel`. It focuses on proving the
+framework-level symptom first: whether `onRequestError` fires for stale
+revalidation failures.
